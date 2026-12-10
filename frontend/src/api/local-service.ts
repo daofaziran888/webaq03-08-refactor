@@ -2,9 +2,22 @@ import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
+import {
+  CONFIRMED_STATUS,
+  issuedVersions,
+  registerNumberOf,
+  versionOf,
+  evaluateAcceptance,
+  type IssuedVersion,
+} from '@/domain/archive'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
+
+export interface RunActionOptions {
+  /** 登记归档（收件）时，档案员在提交前确认的本次收存生效版本。 */
+  version?: string
+}
 
 export function moduleMeta(key: string): ModuleMeta {
   const meta = MODULE_BY_KEY.get(key)
@@ -29,6 +42,10 @@ export function listEntries(key: string, filters: Record<string, string> = {}): 
   return { items: matched, total: matched.length, page: 1, size: matched.length }
 }
 
+function saveFailureMessage(entity: string): string {
+  return `浏览器本地写入被拒绝，${entity}的本次办理未生效，记录仍保持真实状态；可恢复存储后凭原登记编号重试`
+}
+
 export function createEntry(key: string, values: Record<string, string>): ActionResult {
   const meta = moduleMeta(key)
   const missing = domainFor(key).validate(values)
@@ -44,11 +61,40 @@ export function createEntry(key: string, values: Record<string, string>): Action
     pending: true,
     abnormal: false,
   }
-  saveRows(key, [...rows, entry])
+  try {
+    saveRows(key, [...rows, entry])
+  } catch {
+    // 落盘失败时内存未改动，列表与导出都不会出现这笔未保存的登记。
+    return { ok: false, message: saveFailureMessage(meta.entity) }
+  }
   return { ok: true, message: `${meta.entity}已登记` }
 }
 
-export function runAction(key: string, id: number, action: string): ActionResult {
+/**
+ * 登记归档（收件）的领域核对：必须有同号已签发来源、按登记号+生效版本幂等，
+ * 且只允许更新已存在的档案行，不能凭空造出一份此前毫无来源的文件。
+ */
+function applyArchiveAcceptance(
+  rows: EntryRow[],
+  index: number,
+  options?: RunActionOptions,
+): { ok: boolean; message: string; version: string } {
+  const row = rows[index]
+  const registerNo = registerNumberOf(row)
+  const version = (options?.version ?? versionOf(row)).trim()
+  const check = evaluateAcceptance(registerNo, version, listRows('report'), rows, Number(row.id))
+  if (!check.ok) {
+    return { ok: false, message: check.message, version }
+  }
+  return { ok: true, message: '', version }
+}
+
+export function runAction(
+  key: string,
+  id: number,
+  action: string,
+  options?: RunActionOptions,
+): ActionResult {
   const meta = moduleMeta(key)
   const target = domainFor(key).actionTarget(action)
   if (!target) {
@@ -66,17 +112,55 @@ export function runAction(key: string, id: number, action: string): ActionResult
       return { ok: false, message: hold.message }
     }
   }
+
+  // 归档模块的登记归档走专属收件核对，两个入口（行内动作、续办编号定位）共用同一规则。
+  let acceptedVersion: string | undefined
+  if (key === 'archive' && action === '登记归档') {
+    const acceptance = applyArchiveAcceptance(rows, index, options)
+    if (!acceptance.ok) {
+      return { ok: false, message: acceptance.message }
+    }
+    acceptedVersion = acceptance.version
+  }
+
   const lastStatus = meta.statuses[meta.statuses.length - 1]
   const updated: EntryRow = {
     ...rows[index],
     status: target,
-    pending: target !== lastStatus && target !== '已确认',
+    pending: target !== lastStatus && target !== CONFIRMED_STATUS,
     abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
+  }
+  if (acceptedVersion !== undefined) {
+    updated['生效版本'] = acceptedVersion
   }
   const next = [...rows]
   next[index] = updated
-  saveRows(key, next)
+  try {
+    saveRows(key, next)
+  } catch {
+    // 本地写入被拒绝：内存保持原状态，页面、下载与刷新后的导出是同一份事实。
+    return { ok: false, message: saveFailureMessage(meta.entity) }
+  }
   return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+}
+
+export interface ArchiveLedger {
+  registerNo: string
+  /** 该登记号下每个已签发版本的交付/收存情况，两版分别核对。 */
+  versions: IssuedVersion[]
+  /** 该登记号下已有的档案行，含尚未收件成功的待确认行。 */
+  targetRows: EntryRow[]
+}
+
+/** 续办编号进入时的一页核对：来源签发版、已收存版本、待办档案行在同一事实下展示。 */
+export function archiveLedger(registerNo: string): ArchiveLedger {
+  const no = registerNo.trim()
+  const archiveRows = listRows('archive')
+  return {
+    registerNo: no,
+    versions: issuedVersions(listRows('report'), archiveRows, no),
+    targetRows: archiveRows.filter((row) => registerNumberOf(row) === no),
+  }
 }
 
 export function resetModule(key: string): PageResult {
@@ -95,6 +179,7 @@ export function exportEntries(
   filters: Record<string, string> = {},
 ): { filename: string; content: string } {
   const meta = moduleMeta(key)
+  // 清单列名与原有办理行为不变：id + 原字段 + status，只反映已落盘的真实状态。
   const header = ['id', ...meta.fields, 'status']
   const lines = [header.map(csvCell).join(',')]
   for (const row of filterRows(listRows(key), filters)) {

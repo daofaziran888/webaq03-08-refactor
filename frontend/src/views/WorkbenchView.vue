@@ -1,5 +1,10 @@
 <template>
-  <section class="page" :data-module="meta.key">
+  <section
+    class="page"
+    :class="{ located: locatedNo !== '' }"
+    :data-module="meta.key"
+    :data-located="locatedNo || undefined"
+  >
     <header class="page-head">
       <div>
         <h2>{{ meta.name }}</h2>
@@ -14,6 +19,54 @@
         </button>
       </div>
     </header>
+
+    <!-- 续办编号进入：登记与下载共用同一份受理事实（仅记录归档模块展示受理面板） -->
+    <section v-if="locatedNo && props.moduleKey === 'archive'" class="locate-banner" data-testid="locate-panel">
+      <header class="locate-head">
+        <h3>续办受理核对 · 登记编号 {{ locatedNo }}</h3>
+        <button class="btn ghost" data-testid="clear-locate" type="button" @click="clearLocate">
+          返回完整清单
+        </button>
+      </header>
+      <p class="locate-tip">
+        下列签发版来自检测报告模块的已签发材料；登记归档与清单导出共用此处核对结果，
+        未保存成功的办理不会进入已确认清单。
+      </p>
+      <ul class="ledger-list">
+        <li
+          v-for="item in ledger.versions"
+          :key="`${item.reportRowId}-${item.version}`"
+          class="ledger-item"
+          :class="{ received: item.received }"
+          :data-testid="`ledger-version-${item.reportRowId}`"
+          :data-version="item.version"
+          :data-received="item.received ? 'true' : 'false'"
+        >
+          <span class="ledger-version">生效版本：{{ item.version }}</span>
+          <span class="ledger-date">签发日期：{{ item.issueDate || '—' }}</span>
+          <span class="ledger-badge" :class="item.received ? 'badge-ok' : 'badge-pending'">
+            {{ item.received ? `已交付收存（档案行 ${item.archiveRowId}）` : '待送档' }}
+          </span>
+        </li>
+        <li v-if="!ledger.versions.length" class="ledger-empty" data-testid="ledger-empty">
+          该登记号下暂无已签发的来源材料，不能登记归档
+        </li>
+      </ul>
+      <p class="ledger-targets" data-testid="ledger-targets">
+        本号现有档案行：
+        <template v-if="ledger.targetRows.length">
+          <span
+            v-for="row in ledger.targetRows"
+            :key="String(row.id)"
+            class="target-chip"
+            :data-testid="`ledger-target-${row.id}`"
+          >
+            {{ row['档案编号'] }} · {{ row.status }} · 版本 {{ row['生效版本'] || '—' }}
+          </span>
+        </template>
+        <template v-else>无</template>
+      </p>
+    </section>
 
     <div class="stat-row">
       <article v-for="item in stats" :key="item.label" class="stat-card">
@@ -46,7 +99,13 @@
         </tr>
       </thead>
       <tbody>
-        <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
+        <tr
+          v-for="(row, rowIndex) in rows"
+          :key="String(row.id)"
+          :data-testid="`row-${row.id}`"
+          :data-status="String(row.status)"
+          :data-row-index="rowIndex"
+        >
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
@@ -86,13 +145,60 @@
       </form>
     </div>
 
+    <!-- 登记归档（收件）提交前确认：看清本次收哪一版 -->
+    <div v-if="pendingArchive" class="modal-backdrop" data-testid="archive-confirm-modal">
+      <form class="modal" @submit.prevent="confirmArchive">
+        <h3>登记归档确认</h3>
+        <p class="confirm-line">
+          档案编号：{{ pendingArchive.row['档案编号'] }} ｜ 登记编号：{{ pendingArchive.registerNo }}
+        </p>
+        <p class="confirm-line">当前状态：{{ pendingArchive.row.status }}（提交成功后才会变为已确认）</p>
+        <fieldset class="version-fieldset">
+          <legend>本次收存的生效版本（两份签发材料不能共用一次收件）</legend>
+          <label
+            v-for="item in pendingArchive.versions"
+            :key="`${item.reportRowId}-${item.version}`"
+            class="version-option"
+            :class="{ disabled: item.received }"
+          >
+            <input
+              v-model="selectedVersion"
+              type="radio"
+              name="archive-version"
+              :value="item.version"
+              :disabled="item.received"
+              :data-testid="`version-option-${item.reportRowId}`"
+            />
+            <span>版本 {{ item.version }} ｜ 签发日期 {{ item.issueDate || '—' }}</span>
+            <span class="ledger-badge" :class="item.received ? 'badge-ok' : 'badge-pending'">
+              {{ item.received ? '已交付收存' : '待送档' }}
+            </span>
+          </label>
+          <p v-if="!pendingArchive.versions.length" class="error-text" data-testid="no-source-warning">
+            该登记号暂无已签发的来源材料，无法登记归档
+          </p>
+        </fieldset>
+        <div class="page-actions">
+          <button class="btn" type="button" data-testid="cancel-archive" @click="pendingArchive = null">取消</button>
+          <button
+            class="btn primary"
+            data-testid="confirm-archive"
+            type="submit"
+            :disabled="creating || !selectedVersion"
+          >
+            {{ creating ? '提交中…' : '确认登记归档' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
       <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
     </footer>
 
-    <!-- 跨模块数据流面板 -->
-    <section class="cross-panel" data-testid="cross-panel">
+    <!-- 跨模块数据流面板：续办定位时让位给单笔受理 -->
+    <section v-if="!locatedNo || props.moduleKey !== 'archive'" class="cross-panel" data-testid="cross-panel">
       <header class="cross-panel-head">
         <h3>跨模块数据流分析</h3>
         <div class="cross-actions">
@@ -173,14 +279,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
 import {
+  archiveLedger,
   createEntry,
   downloadEntries,
   listEntries,
   moduleMeta,
   runAction as applyAction,
+  type ArchiveLedger,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
 import {
@@ -190,8 +299,11 @@ import {
   getCrossFlowActions,
   runAllChecks,
 } from '@/domain/cross-module'
+import { alreadyReceivedMessage, registerNumberOf, versionOf } from '@/domain/archive'
 
 const props = defineProps<{ moduleKey: string }>()
+const route = useRoute()
+const router = useRouter()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
@@ -201,6 +313,13 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+
+// 续办编号：路由 query 中的「续办编号」把长列表收拢成单笔可核对受理。
+const locatedNo = computed(() => String(route.query['续办编号'] ?? '').trim())
+const ledger = ref<ArchiveLedger>({ registerNo: '', versions: [], targetRows: [] })
+const pendingArchive = ref<{ row: EntryRow; registerNo: string; versions: ArchiveLedger['versions'] } | null>(null)
+const selectedVersion = ref('')
+
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -243,9 +362,25 @@ function applyCrossMark() {
 }
 
 function resetFilters() {
-  filters.value = {}
+  if (locatedNo.value) {
+    // 定位模式下重置仍要保持本号受理范围
+    filters.value = { '登记编号': locatedNo.value }
+  } else {
+    filters.value = {}
+  }
   void reload()
 }
+
+function clearLocate() {
+  void router.push({ path: route.path, query: {} })
+}
+
+watch(locatedNo, (no) => {
+  if (no) {
+    filters.value = { '登记编号': no }
+  }
+  void reload()
+})
 
 async function exportRows() {
   errorMessage.value = ''
@@ -279,6 +414,24 @@ async function submitCreate() {
 
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  // 记录归档的登记归档：先弹出版本确认，提交前看清收哪一版。
+  if (props.moduleKey === 'archive' && action === '登记归档') {
+    // 已实际生效的收件不能重复办理，也不能改收另一版：入口直接拦下，不弹确认窗。
+    if (row.status === '已确认') {
+      errorMessage.value = alreadyReceivedMessage(row)
+      return
+    }
+    const registerNo = registerNumberOf(row)
+    const current = archiveLedger(registerNo)
+    const versions = current.versions
+    const ownVersion = versionOf(row)
+    const preferred = versions.find((item) => item.version === ownVersion && !item.received)
+      ?? versions.find((item) => !item.received)
+      ?? versions[0]
+    selectedVersion.value = preferred ? preferred.version : ''
+    pendingArchive.value = { row, registerNo, versions }
+    return
+  }
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
@@ -288,19 +441,49 @@ async function runAction(action: string, row: EntryRow) {
   }
 }
 
+async function confirmArchive() {
+  if (!pendingArchive.value) return
+  creating.value = true
+  errorMessage.value = ''
+  try {
+    const result = await applyAction(
+      meta.key,
+      Number(pendingArchive.value.row.id),
+      '登记归档',
+      { version: selectedVersion.value },
+    )
+    if (!result.ok) throw new Error(result.message)
+    pendingArchive.value = null
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  } finally {
+    creating.value = false
+  }
+}
+
 let requestNumber = 0
 async function reload() {
   const current = ++requestNumber
   errorMessage.value = ''
   try {
-    const payload = await listEntries(meta.key, filters.value)
+    const activeFilters = locatedNo.value ? { '登记编号': locatedNo.value } : filters.value
+    const payload = await listEntries(meta.key, activeFilters)
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
+    if (props.moduleKey === 'archive' && locatedNo.value) {
+      ledger.value = archiveLedger(locatedNo.value)
+    }
   } catch (error) {
     if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }
 }
 
-onMounted(reload)
+onMounted(() => {
+  if (locatedNo.value) {
+    filters.value = { '登记编号': locatedNo.value }
+  }
+  void reload()
+})
 </script>

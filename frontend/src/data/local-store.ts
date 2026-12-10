@@ -15,14 +15,22 @@ function readStorage(): Record<string, EntryRow[]> {
   }
   const raw = window.localStorage.getItem(STORAGE_KEY)
   if (!raw) {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fallback))
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fallback))
+    } catch {
+      // 存储整体拒绝写入时，读取仍回落到示例数据，页面不至于打不开。
+    }
     return fallback
   }
   try {
     const parsed = JSON.parse(raw) as Record<string, EntryRow[]>
     return { ...fallback, ...parsed }
   } catch {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fallback))
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fallback))
+    } catch {
+      // 同上：写不进去也不阻断读取。
+    }
     return fallback
   }
 }
@@ -42,10 +50,13 @@ export function listRows(key: string): EntryRow[] {
 
 export function saveRows(key: string, rows: EntryRow[]): void {
   const next = { ...allRows(), [key]: rows }
-  cache = next
+  // 先落盘、后改内存：浏览器拒绝写入（配额、隐私模式、存储被禁用）时直接抛错，
+  // 内存 cache 保持原样。动作层据此回报失败，页面与下次刷新读到的都是真实状态，
+  // 不会出现「当场显示已确认、刷新又回到待确认」的两份事实。
   if (typeof window !== 'undefined' && window.localStorage) {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
   }
+  cache = next
 }
 
 export function resetRows(key: string): EntryRow[] {
